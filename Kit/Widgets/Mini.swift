@@ -11,7 +11,7 @@
 
 import Cocoa
 
-public class Mini: WidgetWrapper {
+public class Mini: WidgetWrapper, StatusItemDrawable {
     public private(set) var labelState: Bool = true
     private var colorState: SColor = .monochrome
     private var alignmentState: String = "left"
@@ -82,6 +82,8 @@ public class Mini: WidgetWrapper {
             self.colorState = SColor.fromString(Store.shared.string(key: "\(self.title)_\(self.type.rawValue)_color", defaultValue: self.colorState.key))
             self.labelState = Store.shared.bool(key: "\(self.title)_\(self.type.rawValue)_label", defaultValue: self.labelState)
             self.alignmentState = Store.shared.string(key: "\(self.title)_\(self.type.rawValue)_alignment", defaultValue: self.alignmentState)
+            self.shadowSize.width = self.width
+            self.setFrameSize(self.shadowSize)
         }
     }
     
@@ -91,32 +93,34 @@ public class Mini: WidgetWrapper {
     
     public override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
-        
+        self.drawWidget()
+    }
+    
+    func drawWidget() {
         var value: Double = 0
         var pressureLevel: RAMPressure = .normal
         var colorZones: colorZones = (0.6, 0.8)
         var label: String = ""
         var suffix: String = ""
-        self.queue.sync {
+        let colorState = self.queue.sync {
             value = self._value
             pressureLevel = self._pressureLevel
             colorZones = self._colorZones
             label = self._label
             suffix = self._suffix
+            return self.colorState
         }
         
         let valueSize: CGFloat = self.labelState ? 12 : 14
-        var origin: CGPoint = CGPoint(x: Constants.Widget.margin.x, y: (Constants.Widget.height-valueSize)/2)
+        let height = self.bounds.height + 2 * Constants.Widget.margin.y
+        var origin: CGPoint = CGPoint(x: Constants.Widget.margin.x, y: (height-valueSize)/2)
         let style = NSMutableParagraphStyle()
         style.alignment = self.labelState ? self.alignment : .center
         
         if self.labelState {
-            let style = NSMutableParagraphStyle()
-            style.alignment = self.alignment
-            
             let stringAttributes = [
                 NSAttributedString.Key.font: NSFont.systemFont(ofSize: 7, weight: .light),
-                NSAttributedString.Key.foregroundColor: self.isDarkMode ? NSColor.white : NSColor.textColor,
+                NSAttributedString.Key.foregroundColor: self.statusIsDark ? NSColor.white : NSColor.textColor,
                 NSAttributedString.Key.paragraphStyle: style
             ]
             let rect = CGRect(x: origin.x, y: 12, width: self.width - (Constants.Widget.margin.x*2), height: 7)
@@ -127,12 +131,12 @@ public class Mini: WidgetWrapper {
         }
         
         var color: NSColor = .controlAccentColor
-        switch self.colorState {
+        switch colorState {
         case .systemAccent: color = .controlAccentColor
         case .utilization: color = value.usageColor(zones: colorZones, reversed: self.title == "BAT")
         case .pressure: color = pressureLevel.pressureColor()
-        case .monochrome: color = (self.isDarkMode ? NSColor.white : NSColor.black)
-        default: color = self.colorState.additional as? NSColor ?? .controlAccentColor
+        case .monochrome: color = (self.statusIsDark ? NSColor.white : NSColor.black)
+        default: color = colorState.additional as? NSColor ?? .controlAccentColor
         }
         
         let stringAttributes = [
@@ -141,22 +145,23 @@ public class Mini: WidgetWrapper {
             NSAttributedString.Key.paragraphStyle: style
         ]
         let rect = CGRect(x: origin.x, y: origin.y, width: self.width - (Constants.Widget.margin.x*2), height: valueSize+1)
-        let str = NSAttributedString.init(string: "\(Int(value.rounded(toPlaces: 2) * 100))\(suffix)", attributes: stringAttributes)
+        let str = NSAttributedString.init(string: "\(Self.displayValue(value))\(suffix)", attributes: stringAttributes)
         str.draw(with: rect)
-        
-        self.setWidth(self.width)
+    }
+    
+    private static func displayValue(_ value: Double) -> Int {
+        Int((value * 100).rounded())
     }
     
     public func setValue(_ newValue: Double) {
         let updated = self.queue.sync { () -> Bool in
-            guard self._value != newValue else { return false }
+            let previous = self._value
+            guard previous != newValue else { return false }
             self._value = newValue
-            return true
+            if Self.displayValue(previous) != Self.displayValue(newValue) { return true }
+            return self.colorState == .utilization && previous.usageColor(zones: self._colorZones) != newValue.usageColor(zones: self._colorZones)
         }
-        guard updated else { return }
-        DispatchQueue.main.async(execute: {
-            self.needsDisplay = true
-        })
+        if updated { self.redraw() }
     }
     
     public func setPressure(_ newPressureLevel: RAMPressure) {
@@ -165,10 +170,7 @@ public class Mini: WidgetWrapper {
             self._pressureLevel = newPressureLevel
             return true
         }
-        guard updated else { return }
-        DispatchQueue.main.async(execute: {
-            self.needsDisplay = true
-        })
+        if updated { self.redraw() }
     }
     
     public func setTitle(_ newTitle: String?) {
@@ -181,10 +183,7 @@ public class Mini: WidgetWrapper {
             self._label = title
             return true
         }
-        guard updated else { return }
-        DispatchQueue.main.async(execute: {
-            self.needsDisplay = true
-        })
+        if updated { self.redraw() }
     }
     
     public func setColorZones(_ newColorZones: colorZones) {
@@ -193,10 +192,7 @@ public class Mini: WidgetWrapper {
             self._colorZones = newColorZones
             return true
         }
-        guard updated else { return }
-        DispatchQueue.main.async(execute: {
-            self.needsDisplay = true
-        })
+        if updated { self.redraw() }
     }
     
     public func setSuffix(_ newSuffix: String) {
@@ -205,10 +201,7 @@ public class Mini: WidgetWrapper {
             self._suffix = newSuffix
             return true
         }
-        guard updated else { return }
-        DispatchQueue.main.async(execute: {
-            self.needsDisplay = true
-        })
+        if updated { self.redraw() }
     }
     
     // MARK: - Settings
@@ -238,15 +231,17 @@ public class Mini: WidgetWrapper {
     
     @objc private func toggleColor(_ sender: NSMenuItem) {
         guard let key = sender.representedObject as? String else { return }
-        self.colorState = SColor.fromString(key, defaultValue: self.colorState)
+        let color = SColor.fromString(key, defaultValue: self.colorState)
+        self.queue.sync { self.colorState = color }
         Store.shared.set(key: "\(self.title)_\(self.type.rawValue)_color", value: self.colorState.key)
-        self.display()
+        self.redraw()
     }
     
     @objc private func toggleLabel(_ sender: NSControl) {
         self.labelState = controlState(sender)
         Store.shared.set(key: "\(self.title)_\(self.type.rawValue)_label", value: self.labelState)
-        self.display()
+        self.setWidth(self.width)
+        self.redraw()
     }
     
     @objc private func toggleAlignment(_ sender: NSMenuItem) {
@@ -255,6 +250,6 @@ public class Mini: WidgetWrapper {
             self.alignmentState = newAlignment.key
         }
         Store.shared.set(key: "\(self.title)_\(self.type.rawValue)_alignment", value: key)
-        self.display()
+        self.redraw()
     }
 }

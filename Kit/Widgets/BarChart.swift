@@ -11,7 +11,7 @@
 
 import Cocoa
 
-public class BarChart: WidgetWrapper {
+public class BarChart: WidgetWrapper, StatusItemDrawable {
     private var labelState: Bool = false
     private var boxState: Bool = true
     private var frameState: Bool = false
@@ -75,6 +75,8 @@ public class BarChart: WidgetWrapper {
             self.frameState = Store.shared.bool(key: "\(self.title)_\(self.type.rawValue)_frame", defaultValue: self.frameState)
             self.labelState = Store.shared.bool(key: "\(self.title)_\(self.type.rawValue)_label", defaultValue: self.labelState)
             self.colorState = SColor.fromString(Store.shared.string(key: "\(self.title)_\(self.type.rawValue)_color", defaultValue: self.colorState.key))
+            self.setFrameSize(NSSize(width: self.widgetWidth(for: self._value.count), height: self.frame.height))
+            self.shadowSize = self.frame.size
         }
         
         if preview {
@@ -104,9 +106,34 @@ public class BarChart: WidgetWrapper {
         fatalError("init(coder:) has not been implemented")
     }
     
+    private func widgetWidth(for count: Int) -> CGFloat {
+        let margin = Constants.Widget.margin.x * 2
+        let width: CGFloat
+        switch count {
+        case 0: return 17 + margin
+        case 1: width = 11
+        case 2: width = 22
+        case 3...4: width = 30
+        case 5...8: width = 40
+        case 9...12: width = 50
+        case 13...16: width = 76
+        case 17...32: width = 84
+        default: width = 118
+        }
+        return width + margin + (self.labelState ? 6 + Constants.Widget.spacing : 0)
+    }
+    
+    private func updateWidth() {
+        let count = self.queue.sync { self._value.count }
+        self.setWidth(self.widgetWidth(for: count))
+    }
+    
     public override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
-        
+        self.drawWidget()
+    }
+    
+    func drawWidget() {
         var value: [[ColorValue]] = []
         var pressureLevel: RAMPressure = .normal
         var colorZones: colorZones = (0.6, 0.8)
@@ -117,33 +144,15 @@ public class BarChart: WidgetWrapper {
         }
         
         guard !value.isEmpty else {
-            self.setWidth(0)
+            _ = self.emptyView()
             return
         }
         
-        var width: CGFloat = Constants.Widget.margin.x*2
+        let width = self.widgetWidth(for: value.count)
         var x: CGFloat = 0
-        let lineWidth = 1 / (NSScreen.main?.backingScaleFactor ?? 1)
+        let lineWidth: CGFloat = 0.5
         let offset = lineWidth / 2
-        
-        switch value.count {
-        case 0, 1:
-            width += 10 + (offset*2)
-        case 2:
-            width += 22
-        case 3...4: // 3,4
-            width += 30
-        case 5...8: // 5,6,7,8
-            width += 40
-        case 9...12: // 9..12
-            width += 50
-        case 13...16: // 13..16
-            width += 76
-        case 17...32: // 17..32
-            width += 84
-        default: // > 32
-            width += 118
-        }
+        let dark = self.statusIsDark
         
         if self.labelState {
             let letterHeight = self.frame.height / 3
@@ -156,7 +165,6 @@ public class BarChart: WidgetWrapper {
                 yMargin += letterHeight
             }
             
-            width += letterWidth + Constants.Widget.spacing
             x = letterWidth + Constants.Widget.spacing
         }
         
@@ -166,17 +174,17 @@ public class BarChart: WidgetWrapper {
             width: width - x - (offset*2) - (Constants.Widget.margin.x*2),
             height: self.frame.size.height - (offset*2)
         ), xRadius: 2, yRadius: 2)
+        box.lineWidth = lineWidth
         
         if self.boxState {
-            (self.isDarkMode ? NSColor.white : NSColor.black).set()
+            (dark ? NSColor.white : NSColor.black).set()
             box.stroke()
             box.fill()
         }
         
         let widthForBarChart = box.bounds.width
-        let partitionMargin: CGFloat = 0.5
-        let partitionsMargin: CGFloat = (CGFloat(value.count - 1)) * partitionMargin / CGFloat(value.count - 1)
-        let partitionWidth: CGFloat = (widthForBarChart / CGFloat(value.count)) - CGFloat(partitionsMargin.isNaN ? 0 : partitionsMargin)
+        let partitionMargin: CGFloat = value.count > 1 ? 0.5 : 0
+        let partitionWidth = widthForBarChart / CGFloat(value.count) - partitionMargin
         let maxPartitionHeight: CGFloat = box.bounds.height
         
         x += offset
@@ -194,9 +202,9 @@ public class BarChart: WidgetWrapper {
                     case .pressure: pressureLevel.pressureColor().set()
                     case .monochrome:
                         if self.boxState {
-                            (self.isDarkMode ? NSColor.black : NSColor.white).set()
+                            (dark ? NSColor.black : NSColor.white).set()
                         } else {
-                            (self.isDarkMode ? NSColor.white : NSColor.black).set()
+                            (dark ? NSColor.white : NSColor.black).set()
                         }
                     default: (self.colorState.additional as? NSColor ?? .controlAccentColor).set()
                     }
@@ -214,27 +222,35 @@ public class BarChart: WidgetWrapper {
         }
         
         if self.boxState || self.frameState {
-            (self.isDarkMode ? NSColor.white : NSColor.black).set()
-            box.lineWidth = lineWidth
+            (dark ? NSColor.white : NSColor.black).set()
             box.stroke()
         }
-        
-        self.setWidth(width)
     }
     
     public func setValue(_ newValue: [[ColorValue]]) {
+        var countChanged = false
         let updated = self.queue.sync { () -> Bool in
             let tolerance: CGFloat = 0.01
-            let isDifferent = self._value.count != newValue.count || zip(self._value, newValue).contains { row1, row2 in
+            countChanged = self._value.count != newValue.count
+            let isDifferent = countChanged || zip(self._value, newValue).contains { row1, row2 in
                 row1.count != row2.count || zip(row1, row2).contains { val1, val2 in
-                    abs(val1.value - val2.value) > tolerance || val1.color != val2.color
+                    if abs(val1.value - val2.value) > tolerance || val1.color != val2.color { return true }
+                    guard val1.color == nil, self.colorState == .utilization else { return false }
+                    return (val1.value <= self._colorZones.orange) != (val2.value <= self._colorZones.orange) ||
+                        (val1.value <= self._colorZones.red) != (val2.value <= self._colorZones.red)
                 }
             }
             guard isDifferent else { return false }
             self._value = newValue
             return true
         }
-        if updated {
+        guard updated else { return }
+        if countChanged {
+            DispatchQueue.main.async {
+                self.updateWidth()
+                self.redraw()
+            }
+        } else {
             self.redraw()
         }
     }
@@ -245,7 +261,7 @@ public class BarChart: WidgetWrapper {
             self._pressureLevel = newPressureLevel
             return true
         }
-        if updated {
+        if updated && self.colorState == .pressure {
             self.redraw()
         }
     }
@@ -256,7 +272,7 @@ public class BarChart: WidgetWrapper {
             self._colorZones = newColorZones
             return true
         }
-        if updated {
+        if updated && self.colorState == .utilization {
             self.redraw()
         }
     }
@@ -297,6 +313,7 @@ public class BarChart: WidgetWrapper {
     @objc private func toggleLabel(_ sender: NSControl) {
         self.labelState = controlState(sender)
         Store.shared.set(key: "\(self.title)_\(self.type.rawValue)_label", value: self.labelState)
+        self.updateWidth()
         self.redraw()
     }
     

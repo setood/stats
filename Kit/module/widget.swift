@@ -154,6 +154,121 @@ public protocol widget_p: NSView {
     func settings() -> NSView
 }
 
+// Keep the status button's replicated view free of custom drawing. AppKit can
+// copy the finished pixels to other menu bars without invoking the widgets.
+protocol StatusItemDrawable: AnyObject {
+    func drawWidget()
+}
+
+public final class StatusItemContent {
+    fileprivate weak var button: NSStatusBarButton?
+    private let root: NSView
+    private var widgets: [WidgetWrapper & StatusItemDrawable] = []
+    private var separators: [NSRect] = []
+    private var appearance: NSKeyValueObservation?
+    private var lastBitmap: NSBitmapImageRep?
+    private var pending = false
+    
+    public init?(_ item: NSStatusItem?, root: NSView) {
+        guard let button = item?.button else { return nil }
+        self.button = button
+        self.root = root
+        self.appearance = button.observe(\.effectiveAppearance, options: [.old, .new]) { [weak self] _, change in
+            guard change.oldValue?.name != change.newValue?.name else { return }
+            self?.invalidate()
+        }
+        NotificationCenter.default.addObserver(self, selector: #selector(self.invalidate), name: NSColor.systemColorsDidChangeNotification, object: nil)
+    }
+    
+    public func update(_ views: [NSView], separators: [NSRect] = []) {
+        guard let button = self.button else { return }
+        for widget in self.widgets where widget.imageHost === self {
+            widget.imageHost = nil
+        }
+        self.widgets = views.compactMap { $0 as? (WidgetWrapper & StatusItemDrawable) }
+        self.separators = separators
+        guard !self.widgets.isEmpty, self.widgets.count == views.count else {
+            self.showLiveView()
+            return
+        }
+        if self.root.superview === button {
+            self.root.removeFromSuperview()
+        }
+        self.widgets.forEach { $0.imageHost = self }
+        self.invalidate()
+    }
+    
+    private func showLiveView() {
+        guard let button = self.button else { return }
+        for widget in self.widgets where widget.imageHost === self {
+            widget.imageHost = nil
+        }
+        self.widgets = []
+        self.lastBitmap = nil
+        if self.root.superview !== button {
+            button.image = NSImage()
+            button.addSubview(self.root)
+        }
+    }
+    
+    // Multiple readings and layout changes in one run loop need a single image.
+    @objc fileprivate func invalidate() {
+        guard !self.pending, !self.widgets.isEmpty else { return }
+        self.pending = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.pending = false
+            self.render()
+        }
+    }
+    
+    private func render() {
+        let size = self.root.bounds.size
+        guard let button = self.button, !self.widgets.isEmpty, size.width > 0, size.height > 0 else { return }
+        // Include Retina pixels even when the primary display runs at 1x.
+        let scale: CGFloat = 2
+        let pixelsWide = Int(ceil(size.width * scale))
+        guard let bitmap = NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: pixelsWide, pixelsHigh: Int(ceil(size.height * scale)),
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 4 * pixelsWide, bitsPerPixel: 32
+        ), let context = NSGraphicsContext(bitmapImageRep: bitmap) else {
+            self.showLiveView()
+            return
+        }
+        
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = context
+        let cg = context.cgContext
+        cg.scaleBy(x: scale, y: scale)
+        cg.clear(CGRect(origin: .zero, size: size))
+        button.effectiveAppearance.performAsCurrentDrawingAppearance {
+            cg.setFillColor((button.isDarkMode ? NSColor.white : NSColor.black).cgColor)
+            self.separators.forEach { cg.fill($0) }
+            for widget in self.widgets {
+                guard widget === self.root || widget.isDescendant(of: self.root) else { continue }
+                let origin = widget === self.root ? NSPoint.zero : widget.convert(NSPoint.zero, to: self.root)
+                cg.saveGState()
+                cg.translateBy(x: origin.x, y: origin.y)
+                cg.clip(to: widget.bounds)
+                widget.drawWidget()
+                cg.restoreGState()
+            }
+        }
+        NSGraphicsContext.restoreGraphicsState()
+        bitmap.size = size
+        
+        if let last = self.lastBitmap, last.size == size, last.bytesPerRow == bitmap.bytesPerRow,
+           let lhs = last.bitmapData, let rhs = bitmap.bitmapData, memcmp(lhs, rhs, bitmap.bytesPerRow * bitmap.pixelsHigh) == 0 {
+            return
+        }
+        self.lastBitmap = bitmap
+        let image = NSImage(size: size)
+        image.addRepresentation(bitmap)
+        if button.imageScaling != .scaleNone { button.imageScaling = .scaleNone }
+        button.image = image
+    }
+}
+
 open class WidgetWrapper: NSView, widget_p {
     public var type: widget_t
     public var title: String
@@ -161,6 +276,8 @@ open class WidgetWrapper: NSView, widget_p {
     public var onClick: (() -> Void)? = nil
     public var shadowSize: CGSize
     internal var queue: DispatchQueue
+    fileprivate weak var imageHost: StatusItemContent?
+    internal var statusIsDark: Bool { self.imageHost?.button?.isDarkMode ?? self.isDarkMode }
     
     public init(_ type: widget_t, title: String, frame: NSRect) {
         self.type = type
@@ -214,7 +331,11 @@ open class WidgetWrapper: NSView, widget_p {
     
     public func redraw() {
         DispatchQueue.main.async { [weak self] in
-            self?.needsDisplay = true
+            if let host = self?.imageHost {
+                host.invalidate()
+            } else {
+                self?.needsDisplay = true
+            }
         }
     }
     
@@ -278,7 +399,11 @@ public class SWidget {
     
     private let imageProvider: () -> NSImage
     private var menuBarItem: NSStatusItem? = nil
+    private var statusContent: StatusItemContent?
     private var originX: CGFloat
+    internal var statusWindow: NSWindow? {
+        self.item.window ?? (self.item as? WidgetWrapper)?.imageHost?.button?.window
+    }
     
     public init(_ type: widget_t, defaultWidget: widget_t, module: String, item: widget_p, instanceID: String? = nil, image: @autoclosure @escaping () -> NSImage) {
         self.type = type
@@ -293,6 +418,7 @@ public class SWidget {
             self?.sizeCallback?()
             if let s = self, let item = s.menuBarItem, let width: CGFloat = self?.item.frame.width, item.length != width {
                 item.length = width
+                s.statusContent?.invalidate()
             }
         }
         self.item.identifier = NSUserInterfaceItemIdentifier(self.type.rawValue)
@@ -345,8 +471,8 @@ public class SWidget {
                 if self.item.frame.origin.x != self.originX {
                     self.item.setFrameOrigin(NSPoint(x: self.originX, y: self.item.frame.origin.y))
                 }
-                self.menuBarItem?.button?.addSubview(self.item)
-                self.menuBarItem?.button?.image = NSImage()
+                self.statusContent = StatusItemContent(self.menuBarItem, root: self.item)
+                self.statusContent?.update([self.item])
                 self.menuBarItem?.button?.toolTip = self.item.toolTip ?? "\(localizedString(self.module)): \(self.type.name())"
                 
                 if let item = self.menuBarItem, !item.isVisible {
@@ -364,6 +490,7 @@ public class SWidget {
                 if preservePosition {
                     saveNSStatusItemPosition(id: self.autosaveName)
                 }
+                self.statusContent = nil
                 NSStatusBar.system.removeStatusItem(item)
                 self.menuBarItem = nil
             })
@@ -392,6 +519,7 @@ public class MenuBar {
     
     private var moduleName: String
     private var menuBarItem: NSStatusItem? = nil
+    private var statusContent: StatusItemContent?
     private var queue: DispatchQueue
     
     private var combinedModules: Bool {
@@ -447,19 +575,13 @@ public class MenuBar {
             } else if let s = self, s.oneView {
                 if state, let w = s.activeWidgets.first(where: { $0.type == type }) {
                     DispatchQueue.main.async(execute: {
+                        s.view.addWidget(w.item)
                         s.recalculateWidth()
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                            s.view.addWidget(w.item)
-                            s.view.recalculate(s.sortedWidgets)
-                        }
                     })
                 } else {
                     DispatchQueue.main.async(execute: {
                         s.view.removeWidget(type: type)
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                            s.recalculateWidth()
-                            s.view.recalculate(s.sortedWidgets)
-                        }
+                        s.recalculateWidth()
                     })
                 }
             } else {
@@ -541,8 +663,7 @@ public class MenuBar {
                 self.menuBarItem?.isVisible = true
                 
                 self.view.setFrameOrigin(.zero)
-                self.menuBarItem?.button?.addSubview(self.view)
-                self.menuBarItem?.button?.image = NSImage()
+                self.statusContent = StatusItemContent(self.menuBarItem, root: self.view)
                 self.menuBarItem?.button?.toolTip = "\(localizedString(self.moduleName))"
                 self.menuBarItem?.button?.target = self
                 self.menuBarItem?.button?.action = #selector(self.togglePopup)
@@ -551,6 +672,7 @@ public class MenuBar {
                 self.recalculateWidth()
             } else if let item = self.menuBarItem {
                 saveNSStatusItemPosition(id: self.moduleName)
+                self.statusContent = nil
                 NSStatusBar.system.removeStatusItem(item)
                 self.menuBarItem = nil
             }
@@ -563,10 +685,12 @@ public class MenuBar {
         let w = self.activeWidgets.isEmpty ? 0 : self.activeWidgets.map({ $0.item.frame.width }).reduce(0, +) +
             (CGFloat(self.activeWidgets.count - 1) * Constants.Widget.spacing) +
             Constants.Widget.spacing * 2
-        self.menuBarItem?.length = w
-        self.view.setFrameSize(NSSize(width: w, height: Constants.Widget.height))
+        if self.menuBarItem?.length != w { self.menuBarItem?.length = w }
+        let size = NSSize(width: w, height: Constants.Widget.height)
+        if self.view.frame.size != size { self.view.setFrameSize(size) }
         
         self.view.recalculate(self.sortedWidgets)
+        self.statusContent?.update(self.view.subviews)
         self.callback?()
     }
     
@@ -616,7 +740,7 @@ public class MenuBar {
         guard let name = notification.userInfo?["module"] as? String, name == self.moduleName else {
             return
         }
-        self.view.recalculate(self.sortedWidgets)
+        self.recalculateWidth()
     }
 }
 
@@ -643,7 +767,7 @@ public class MenuBarView: NSView {
         var x: CGFloat = Constants.Widget.spacing
         list.forEach { (type: widget_t) in
             for view in self.subviews where view.identifier == NSUserInterfaceItemIdentifier(type.rawValue) {
-                view.setFrameOrigin(NSPoint(x: x, y: view.frame.origin.y))
+                if view.frame.origin.x != x { view.setFrameOrigin(NSPoint(x: x, y: view.frame.origin.y)) }
                 x = view.frame.origin.x + view.frame.width + Constants.Widget.spacing
             }
         }

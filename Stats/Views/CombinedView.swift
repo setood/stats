@@ -14,6 +14,8 @@ import Kit
 
 internal class CombinedView: NSObject, NSGestureRecognizerDelegate {
     private var menuBarItem: NSStatusItem? = nil
+    private var statusContent: StatusItemContent?
+    private var layoutPending = false
     private var view: NSView = NSView(frame: NSRect(x: 0, y: 0, width: 0, height: Constants.Widget.height))
     private var popup: PopupWindow? = nil
     private var clickMonitor: Any? = nil
@@ -52,9 +54,7 @@ internal class CombinedView: NSObject, NSGestureRecognizerDelegate {
         modules.forEach { (m: Module) in
             m.menuBar.callback = { [weak self] in
                 if let s = self?.status, s {
-                    DispatchQueue.main.async(execute: {
-                        self?.recalculate()
-                    })
+                    self?.scheduleLayout()
                 }
             }
             m.summaryCallback = { [weak self] module, value in
@@ -95,8 +95,7 @@ internal class CombinedView: NSObject, NSGestureRecognizerDelegate {
         DispatchQueue.main.async(execute: {
             self.menuBarItem?.autosaveName = "CombinedModules"
         })
-        self.menuBarItem?.button?.addSubview(self.view)
-        self.menuBarItem?.button?.image = NSImage()
+        self.statusContent = StatusItemContent(self.menuBarItem, root: self.view)
         self.menuBarItem?.button?.toolTip = localizedString("Combined modules")
         
         self.menuBarItem?.button?.target = self
@@ -113,7 +112,19 @@ internal class CombinedView: NSObject, NSGestureRecognizerDelegate {
         if let item = self.menuBarItem {
             NSStatusBar.system.removeStatusItem(item)
         }
+        self.statusContent = nil
         self.menuBarItem = nil
+    }
+    
+    private func scheduleLayout() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.layoutPending else { return }
+            self.layoutPending = true
+            DispatchQueue.main.async {
+                self.layoutPending = false
+                self.recalculate()
+            }
+        }
     }
     
     private func recalculate() {
@@ -123,11 +134,13 @@ internal class CombinedView: NSObject, NSGestureRecognizerDelegate {
         self.menuBarItem?.button?.setAccessibilityLabel(localizedString("Combined modules"))
         
         if CombinedModulesWidget.current.isSummaryWidget {
+            self.statusContent?.update([])
             self.updateSummary()
             return
         }
         
         if CombinedModulesWidget.current == .icon {
+            self.statusContent?.update([])
             self.view.addSubview(AppIcon())
             self.view.setFrameSize(NSSize(width: AppIcon.size.width, height: self.view.frame.height))
             self.menuBarItem?.length = AppIcon.size.width
@@ -136,11 +149,14 @@ internal class CombinedView: NSObject, NSGestureRecognizerDelegate {
         
         let visibleModules = self.activeModules.filter({ !$0.menuBar.activeWidgets.isEmpty })
         var w: CGFloat = 0
+        var separators: [NSRect] = []
         visibleModules.enumerated().forEach { (i, m) in
             if i != 0 {
                 w += self.spacing
                 if self.separator {
-                    self.view.addSubview(SeparatorLineView(frame: NSRect(x: w, y: 3, width: 1, height: Constants.Widget.height-6)))
+                    let frame = NSRect(x: w, y: 3, width: 1, height: Constants.Widget.height-6)
+                    separators.append(frame)
+                    self.view.addSubview(SeparatorLineView(frame: frame))
                     w += 3 + self.spacing
                 }
             }
@@ -148,8 +164,9 @@ internal class CombinedView: NSObject, NSGestureRecognizerDelegate {
             m.menuBar.view.setFrameOrigin(NSPoint(x: w, y: 0))
             w += m.menuBar.view.frame.width
         }
-        self.view.setFrameSize(NSSize(width: w, height: self.view.frame.height))
-        self.menuBarItem?.length = w
+        if self.view.frame.width != w { self.view.setFrameSize(NSSize(width: w, height: self.view.frame.height)) }
+        if self.menuBarItem?.length != w { self.menuBarItem?.length = w }
+        self.statusContent?.update(visibleModules.flatMap { $0.menuBar.view.subviews }, separators: separators)
     }
     
     private func updateSummary() {
@@ -213,8 +230,8 @@ internal class CombinedView: NSObject, NSGestureRecognizerDelegate {
     }
     
     private func openModulePopup() {
-        guard let window = self.menuBarItem?.button?.window else { return }
-        let location = self.view.convert(window.convertPoint(fromScreen: NSEvent.mouseLocation), from: nil)
+        guard let button = self.menuBarItem?.button, let window = button.window else { return }
+        let location = button.convert(window.convertPoint(fromScreen: NSEvent.mouseLocation), from: nil)
         let visibleModules = self.activeModules.filter({ !$0.menuBar.activeWidgets.isEmpty })
         guard let module = visibleModules.last(where: { $0.menuBar.view.frame.minX <= location.x }) ?? visibleModules.first else { return }
         

@@ -222,12 +222,14 @@ private final class DiskMenuBarWidget: NSView, widget_p {
     var onClick: (() -> Void)?
     let content: widget_p
     private let caption = NSTextField(labelWithString: "")
+    private var captionText: String?
     
     init(_ content: widget_p) {
         self.content = content
         super.init(frame: content.frame)
         content.setFrameOrigin(.zero)
         self.caption.font = .systemFont(ofSize: 9, weight: .medium)
+        self.caption.isHidden = true
         self.addSubview(self.caption)
         self.addSubview(content)
         content.widthHandler = { [weak self] in self?.resize() }
@@ -242,18 +244,13 @@ private final class DiskMenuBarWidget: NSView, widget_p {
     
     func settings() -> NSView { self.content.settings() }
     
-    func identify(_ disk: drive, label: String?) {
-        self.toolTip = "\(disk.displayName) (\(disk.BSDName))"
-        self.setAccessibilityLabel(disk.displayName)
-        if let mini = self.content as? Mini, mini.labelState {
-            mini.setTitle(label)
-            self.caption.isHidden = true
-        } else {
-            self.caption.stringValue = label ?? ""
-            self.caption.isHidden = label == nil
-            self.caption.sizeToFit()
-            self.content.isHidden = self.content is Label && label != nil
-        }
+    func setCaption(_ label: String?) {
+        guard self.captionText != label else { return }
+        self.captionText = label
+        self.caption.stringValue = label ?? ""
+        self.caption.isHidden = label == nil
+        self.caption.sizeToFit()
+        self.content.isHidden = self.content is Label && label != nil
         self.resize()
     }
     
@@ -411,15 +408,26 @@ public class Disk: Module {
                     widget = current
                 } else {
                     guard let content = prototype.type.newView(for: self.config) else { continue }
-                    widget = SWidget(prototype.type, defaultWidget: prototype.defaultWidget, module: self.name, item: DiskMenuBarWidget(content), instanceID: disk.uuid, image: prototype.image)
+                    let item: widget_p = (content as? Mini)?.labelState == true ? content : DiskMenuBarWidget(content)
+                    widget = SWidget(prototype.type, defaultWidget: prototype.defaultWidget, module: self.name, item: item, instanceID: disk.uuid, image: prototype.image)
                     if let sample = self.activityReader?.value?.first(where: { $0.uuid == disk.uuid }) {
                         self.updateActivity(content, sample.activity)
                     }
                 }
-                guard let view = widget.item as? DiskMenuBarWidget else { continue }
+                let tooltip = "\(disk.displayName) (\(disk.BSDName))"
+                if widget.item.toolTip != tooltip {
+                    widget.item.toolTip = tooltip
+                    widget.item.setAccessibilityLabel(disk.displayName)
+                }
                 let named = self.selectedDisks.count > 1 || (!disk.root && prototype.type == .mini)
-                view.identify(disk, label: named ? labels[disk.uuid] : nil)
-                self.updateCapacity(view.content, disk)
+                let label = named ? labels[disk.uuid] : nil
+                if let view = widget.item as? DiskMenuBarWidget {
+                    view.setCaption(label)
+                    self.updateCapacity(view.content, disk)
+                } else if let mini = widget.item as? Mini {
+                    mini.setTitle(label)
+                    mini.setValue(disk.percentage)
+                }
                 result.append(widget)
             }
         }
