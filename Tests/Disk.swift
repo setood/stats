@@ -10,10 +10,58 @@
 //
 
 import XCTest
+import Kit
 
 @testable import Disk
 
 class DiskTests: XCTestCase {
+    func testStackJoinsActivityByUUIDAndKeepsPerVolumeMetrics() {
+        let internalDisk = drive(uuid: "a", mediaName: "Data", root: true, size: 100, free: 25)
+        let externalDisk = drive(uuid: "b", mediaName: "Data", removable: true, size: 2_000_000, free: 500_000)
+        let activity = [drive(uuid: "b", activity: stats(read: 90_000, write: 3_000)), drive(uuid: "a", activity: stats(read: 5_000))]
+        let rows = DiskStack.values(capacity: [internalDisk, externalDisk], activity: activity, base: .byte, unit: "auto") { disk in
+            disk.root ? DiskStack(label: "SSD", metrics: [.usage, .read]) : DiskStack(label: "HDD", metrics: [.free, .write])
+        }
+        XCTAssertEqual(rows.map { $0.key }, ["Disk_a", "Disk_b"])
+        XCTAssertEqual(rows.map { $0.value }, ["SSD 75% R 5 KB/s", "HDD 500 KB W 3 KB/s"])
+    }
+    
+    func testStackHandlesDisconnectAndMissingActivity() {
+        let disk = drive(uuid: "b", mediaName: "Backup", size: 0)
+        let settings = DiskStack(label: "", metrics: [.usage, .read, .write])
+        let removed = DiskStack.values(capacity: [], activity: [disk], base: .byte, unit: "auto") { _ in settings }
+        XCTAssertTrue(removed.isEmpty)
+        let mounted = DiskStack.values(capacity: [disk], activity: [], base: .byte, unit: "auto") { _ in settings }
+        XCTAssertEqual(mounted.first?.value, "Backup 0% R – W –")
+    }
+    
+    func testStackSkipsHiddenDisksAndRespectsSpeedUnits() {
+        let disk = drive(uuid: "a", BSDName: "disk1", activity: stats(read: 1_000_000, write: 500_000))
+        let hidden = drive(uuid: "b")
+        let rows = DiskStack.values(capacity: [hidden, disk], activity: [disk], base: .bit, unit: "MB") { volume in
+            DiskStack(label: "", metrics: volume.uuid == hidden.uuid ? [] : [.read, .write])
+        }
+        XCTAssertEqual(rows.map { $0.value }, ["disk1 R 8.00 Mb/s W 4.00 Mb/s"])
+    }
+    
+    func testStackPreferencesFollowVolumeAcrossRemounts() {
+        var disk = drive(uuid: UUID().uuidString, mediaName: "Backup", BSDName: "disk4")
+        let key = disk.stackKey
+        defer {
+            Store.shared.remove(key)
+            Store.shared.remove("\(key)_label")
+        }
+        XCTAssertEqual(DiskStack.settings(for: disk).metrics, [.usage])
+        Store.shared.set(key: key, value: ["free", "read"])
+        Store.shared.set(key: "\(key)_label", value: "HDD")
+        disk.mediaName = "Renamed"
+        disk.BSDName = "disk6"
+        let rows = DiskStack.values(capacity: [disk], activity: [], base: .byte, unit: "auto")
+        XCTAssertEqual(rows.first?.value, "HDD 0 KB R –")
+        Store.shared.set(key: key, value: [])
+        XCTAssertTrue(DiskStack.settings(for: disk).metrics.isEmpty)
+    }
+    
     func testDiskCounterValidation() {
         for value: Any? in [nil, "123", NSNumber(value: true), NSNumber(value: -1), NSNumber(value: 1.5), NSNumber(value: Double.nan), NSNumber(value: Double.infinity)] {
             let activity = ActivityReader.activity(value, previous: 0, elapsed: 1)

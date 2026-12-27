@@ -78,6 +78,9 @@ public struct drive: Codable {
         return Double(usedSpace) / Double(total)
     }
     
+    var stackKey: String { "Disk_\(self.uuid)_stack" }
+    var stackName: String { self.mediaName.isEmpty ? self.BSDName : self.mediaName }
+    
     public var popupState: Bool {
         Store.shared.bool(key: "Disk_\(self.uuid)_popup", defaultValue: true)
     }
@@ -85,6 +88,45 @@ public struct drive: Codable {
     public func remote() -> String {
         let id = self.root ? disk_s.startupVolumeGroupID ?? self.uuid : self.uuid
         return "\(id),\(self.size),\(self.size-self.free),,\(self.activity.read),\(self.activity.write)"
+    }
+}
+
+struct DiskStack {
+    enum Metric: String, CaseIterable {
+        case usage, free, read, write
+    }
+    
+    let label: String
+    let metrics: [Metric]
+    
+    static func settings(for disk: drive) -> DiskStack {
+        let values = Store.shared.array(key: disk.stackKey, defaultValue: [Metric.usage.rawValue]) as? [String] ?? []
+        return DiskStack(
+            label: Store.shared.string(key: "\(disk.stackKey)_label", defaultValue: ""),
+            metrics: Metric.allCases.filter { values.contains($0.rawValue) }
+        )
+    }
+    
+    // Capacity lists visible volumes. Activity can arrive independently and in a different order.
+    static func values(capacity: [drive], activity: [drive], base: DataSizeBase, unit: String, settings: (drive) -> DiskStack = DiskStack.settings) -> [Stack_t] {
+        let rates = Dictionary(activity.map { ($0.uuid, $0.activity) }, uniquingKeysWith: { first, _ in first })
+        return capacity.compactMap { disk in
+            let config = settings(disk)
+            guard !config.metrics.isEmpty else { return nil }
+            let label = config.label.isEmpty ? disk.stackName : config.label
+            let fields = config.metrics.map { metric -> String in
+                switch metric {
+                case .usage: return "\(Int((disk.percentage * 100).rounded()))%"
+                case .free: return DiskSize(disk.free).getReadableMemory()
+                case .read, .write:
+                    let symbol = metric == .read ? "R" : "W"
+                    guard let rate = rates[disk.uuid] else { return "\(symbol) –" }
+                    let bytes = metric == .read ? rate.read : rate.write
+                    return "\(symbol) \(Units(bytes: bytes).getReadableSpeed(base: base, unit: unit))"
+                }
+            }
+            return Stack_t(key: "Disk_\(disk.uuid)", value: ([label] + fields).joined(separator: " "), label: disk.stackName)
+        }
     }
 }
 
@@ -276,6 +318,9 @@ public class Disk: Module {
             }
         }
         
+        self.settingsView.stackHandler = { [weak self] in
+            self?.updateStack()
+        }
         self.settingsView.selectedDiskHandler = { [weak self] in
             DispatchQueue.global(qos: .background).async {
                 self?.capacityReader?.read()
@@ -312,6 +357,7 @@ public class Disk: Module {
         DispatchQueue.main.async(execute: {
             self.popupView.capacityCallback(value, mainDiskID: mainDisk?.uuid)
             self.previewView.capacityCallback(value)
+            self.updateStack()
         })
         self.settingsView.setList(value)
         
@@ -384,6 +430,7 @@ public class Disk: Module {
         DispatchQueue.main.async(execute: {
             self.popupView.activityCallback(value)
             self.previewView.activityCallback(value)
+            self.updateStack()
         })
         
         let selectedDisk = self.selectedDisk
@@ -405,6 +452,15 @@ public class Disk: Module {
             default: break
             }
         }
+    }
+    
+    private func updateStack() {
+        guard let widget = self.menuBar.widgets.first(where: { $0.isActive && $0.type == .stack })?.item as? StackWidget,
+              let capacity = self.capacityReader?.value else { return }
+        
+        let base = DataSizeBase(rawValue: Store.shared.string(key: "\(self.name)_base", defaultValue: "byte")) ?? .byte
+        let unit = Store.shared.string(key: "\(self.name)_speedUnit", defaultValue: NetworkSpeedUnitAuto)
+        widget.setValues(DiskStack.values(capacity: capacity.array, activity: self.activityReader?.value?.array ?? [], base: base, unit: unit))
     }
     
     private func SMARTCallback(_ value: Disks) {
