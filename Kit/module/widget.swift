@@ -37,6 +37,11 @@ public enum widget_t: String {
         return SWidget(self, defaultWidget: defaultWidget, module: module, item: item, image: self.previewImage(module: module, config: widgetConfig, icon: icon))
     }
     
+    public func newView(for module: module_c) -> widget_p? {
+        guard let config = module.widgetsConfig[self.rawValue] as? NSDictionary else { return nil }
+        return self.newView(module: module.name, config: config, icon: module.icon, preview: false)
+    }
+    
     private func newView(module: String, config widgetConfig: NSDictionary, icon: NSImage?, preview: Bool) -> widget_p? {
         switch self {
         case .mini:
@@ -228,6 +233,7 @@ public class SWidget {
     public let type: widget_t
     public let defaultWidget: widget_t
     public let module: String
+    public let instanceID: String?
     public private(set) lazy var image: NSImage = self.imageProvider()
     public var item: widget_p
     
@@ -253,6 +259,11 @@ public class SWidget {
         set { Store.shared.set(key: "\(self.module)_\(self.type)_position", value: newValue) }
     }
     
+    private var autosaveName: String {
+        let name = "\(self.module)_\(self.type.rawValue)"
+        return self.instanceID.map { "\(name)_\($0)" } ?? name
+    }
+    
     private var keepMenuBarPosition: Bool {
        Store.shared.bool(key: "keep_menubar_positions", defaultValue: false)
     }
@@ -269,9 +280,10 @@ public class SWidget {
     private var menuBarItem: NSStatusItem? = nil
     private var originX: CGFloat
     
-    public init(_ type: widget_t, defaultWidget: widget_t, module: String, item: widget_p, image: @autoclosure @escaping () -> NSImage) {
+    public init(_ type: widget_t, defaultWidget: widget_t, module: String, item: widget_p, instanceID: String? = nil, image: @autoclosure @escaping () -> NSImage) {
         self.type = type
         self.module = module
+        self.instanceID = instanceID
         self.item = item
         self.defaultWidget = defaultWidget
         self.imageProvider = image
@@ -325,17 +337,17 @@ public class SWidget {
         if state {
             DispatchQueue.main.async(execute: {
                 guard self.menuBarItem == nil else { return }
-                restoreNSStatusItemPosition(id: "\(self.module)_\(self.type.rawValue)")
+                restoreNSStatusItemPosition(id: self.autosaveName)
                 self.menuBarItem = NSStatusBar.system.statusItem(withLength: self.item.frame.width)
                 DispatchQueue.main.async(execute: {
-                    self.menuBarItem?.autosaveName = "\(self.module)_\(self.type.rawValue)"
+                    self.menuBarItem?.autosaveName = self.autosaveName
                 })
                 if self.item.frame.origin.x != self.originX {
                     self.item.setFrameOrigin(NSPoint(x: self.originX, y: self.item.frame.origin.y))
                 }
                 self.menuBarItem?.button?.addSubview(self.item)
                 self.menuBarItem?.button?.image = NSImage()
-                self.menuBarItem?.button?.toolTip = "\(localizedString(self.module)): \(self.type.name())"
+                self.menuBarItem?.button?.toolTip = self.item.toolTip ?? "\(localizedString(self.module)): \(self.type.name())"
                 
                 if let item = self.menuBarItem, !item.isVisible {
                     self.menuBarItem?.isVisible = true
@@ -350,7 +362,7 @@ public class SWidget {
             DispatchQueue.main.async(execute: {
                 guard let item = self.menuBarItem else { return }
                 if preservePosition {
-                    saveNSStatusItemPosition(id: "\(self.module)_\(self.type.rawValue)")
+                    saveNSStatusItemPosition(id: self.autosaveName)
                 }
                 NSStatusBar.system.removeStatusItem(item)
                 self.menuBarItem = nil
@@ -374,6 +386,10 @@ public class MenuBar {
     public var callback: (() -> Void)? = nil
     public var widgets: [SWidget] = []
     
+    // Keep a single settings entry per type, even when it has several status items.
+    public var instanceProvider: (([SWidget]) -> [SWidget])?
+    private var instances: [SWidget] = []
+    
     private var moduleName: String
     private var menuBarItem: NSStatusItem? = nil
     private var queue: DispatchQueue
@@ -385,7 +401,7 @@ public class MenuBar {
     public var view: MenuBarView = MenuBarView()
     public var oneView: Bool = false
     public var activeWidgets: [SWidget] {
-        self.widgets.filter({ $0.isActive })
+        self.instanceProvider == nil ? self.widgets.filter({ $0.isActive }) : self.instances
     }
     public var sortedWidgets: [widget_t] {
         get {
@@ -426,7 +442,9 @@ public class MenuBar {
     
     public func append(_ widget: SWidget) {
         widget.toggleCallback = { [weak self] (type, state) in
-            if let s = self, s.oneView {
+            if self?.instanceProvider != nil {
+                self?.refreshInstances()
+            } else if let s = self, s.oneView {
                 if state, let w = s.activeWidgets.first(where: { $0.type == type }) {
                     DispatchQueue.main.async(execute: {
                         s.recalculateWidth()
@@ -454,17 +472,56 @@ public class MenuBar {
         self.widgets.append(widget)
     }
     
+    public func refreshInstances(replacing type: widget_t? = nil) {
+        guard let provider = self.instanceProvider else { return }
+        let reusable = self.instances.filter { $0.type != type }
+        self.displayInstances(self.active ? provider(reusable) : [])
+    }
+    
+    private func displayInstances(_ next: [SWidget]) {
+        guard !self.instances.elementsEqual(next, by: { $0 === $1 }) else { return }
+        let previous = self.instances
+        self.instances = next
+        for widget in previous where !next.contains(where: { $0 === widget }) {
+            if self.oneView {
+                widget.item.removeFromSuperview()
+            } else {
+                widget.setMenuBarItem(state: false)
+            }
+        }
+        for widget in next where !previous.contains(where: { $0 === widget }) {
+            widget.sizeCallback = { [weak self] in self?.recalculateWidth() }
+            if self.oneView {
+                self.view.addWidget(widget.item)
+            } else {
+                widget.setMenuBarItem(state: true)
+            }
+        }
+        if self.oneView {
+            self.view.subviews = next.map { $0.item }
+            self.recalculateWidth()
+        }
+    }
+    
     public func enable() {
         if self.oneView && !self.combinedModules {
             self.setupMenuBarItem(true)
         }
         self.active = true
-        self.widgets.forEach{ $0.enable() }
+        if self.instanceProvider != nil {
+            DispatchQueue.main.async { self.refreshInstances() }
+        } else {
+            self.widgets.forEach{ $0.enable() }
+        }
         self.callback?()
     }
     
     public func disable() {
-        self.widgets.forEach{ $0.disable() }
+        if self.instanceProvider != nil {
+            DispatchQueue.main.async { self.displayInstances([]) }
+        } else {
+            self.widgets.forEach{ $0.disable() }
+        }
         self.active = false
         if self.oneView {
             self.setupMenuBarItem(false)
@@ -532,8 +589,10 @@ public class MenuBar {
     }
     
     private func toggleOneView() {
-        self.activeWidgets.forEach { (w: SWidget) in
-            w.disable()
+        if self.instanceProvider != nil {
+            self.displayInstances([])
+        } else {
+            self.activeWidgets.forEach { $0.disable() }
         }
         
         if self.combinedModules {
@@ -546,8 +605,10 @@ public class MenuBar {
         
         guard self.active else { return }
         
-        self.activeWidgets.forEach { (w: SWidget) in
-            w.enable()
+        if self.instanceProvider != nil {
+            self.refreshInstances()
+        } else {
+            self.activeWidgets.forEach { $0.enable() }
         }
     }
     
@@ -581,7 +642,7 @@ public class MenuBarView: NSView {
     public func recalculate(_ list: [widget_t] = []) {
         var x: CGFloat = Constants.Widget.spacing
         list.forEach { (type: widget_t) in
-            if let view = self.subviews.first(where: { $0.identifier == NSUserInterfaceItemIdentifier(type.rawValue) }) {
+            for view in self.subviews where view.identifier == NSUserInterfaceItemIdentifier(type.rawValue) {
                 view.setFrameOrigin(NSPoint(x: x, y: view.frame.origin.y))
                 x = view.frame.origin.x + view.frame.width + Constants.Widget.spacing
             }

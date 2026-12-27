@@ -78,9 +78,6 @@ public struct drive: Codable {
         return Double(usedSpace) / Double(total)
     }
     
-    var stackKey: String { "Disk_\(self.uuid)_stack" }
-    var stackName: String { self.mediaName.isEmpty ? self.BSDName : self.mediaName }
-    
     public var popupState: Bool {
         Store.shared.bool(key: "Disk_\(self.uuid)_popup", defaultValue: true)
     }
@@ -88,45 +85,6 @@ public struct drive: Codable {
     public func remote() -> String {
         let id = self.root ? disk_s.startupVolumeGroupID ?? self.uuid : self.uuid
         return "\(id),\(self.size),\(self.size-self.free),,\(self.activity.read),\(self.activity.write)"
-    }
-}
-
-struct DiskStack {
-    enum Metric: String, CaseIterable {
-        case usage, free, read, write
-    }
-    
-    let label: String
-    let metrics: [Metric]
-    
-    static func settings(for disk: drive) -> DiskStack {
-        let values = Store.shared.array(key: disk.stackKey, defaultValue: [Metric.usage.rawValue]) as? [String] ?? []
-        return DiskStack(
-            label: Store.shared.string(key: "\(disk.stackKey)_label", defaultValue: ""),
-            metrics: Metric.allCases.filter { values.contains($0.rawValue) }
-        )
-    }
-    
-    // Capacity lists visible volumes. Activity can arrive independently and in a different order.
-    static func values(capacity: [drive], activity: [drive], base: DataSizeBase, unit: String, settings: (drive) -> DiskStack = DiskStack.settings) -> [Stack_t] {
-        let rates = Dictionary(activity.map { ($0.uuid, $0.activity) }, uniquingKeysWith: { first, _ in first })
-        return capacity.compactMap { disk in
-            let config = settings(disk)
-            guard !config.metrics.isEmpty else { return nil }
-            let label = config.label.isEmpty ? disk.stackName : config.label
-            let fields = config.metrics.map { metric -> String in
-                switch metric {
-                case .usage: return "\(Int((disk.percentage * 100).rounded()))%"
-                case .free: return DiskSize(disk.free).getReadableMemory()
-                case .read, .write:
-                    let symbol = metric == .read ? "R" : "W"
-                    guard let rate = rates[disk.uuid] else { return "\(symbol) –" }
-                    let bytes = metric == .read ? rate.read : rate.write
-                    return "\(symbol) \(Units(bytes: bytes).getReadableSpeed(base: base, unit: unit))"
-                }
-            }
-            return Stack_t(key: "Disk_\(disk.uuid)", value: ([label] + fields).joined(separator: " "), label: disk.stackName)
-        }
     }
 }
 
@@ -257,6 +215,59 @@ public struct Disk_process: Process_p, Codable {
     }
 }
 
+// Each volume has a native widget and its own status item. Mini has room for a
+// title, while the other widgets need a small caption next to their content.
+private final class DiskMenuBarWidget: NSView, widget_p {
+    var widthHandler: (() -> Void)?
+    var onClick: (() -> Void)?
+    let content: widget_p
+    private let caption = NSTextField(labelWithString: "")
+    
+    init(_ content: widget_p) {
+        self.content = content
+        super.init(frame: content.frame)
+        content.setFrameOrigin(.zero)
+        self.caption.font = .systemFont(ofSize: 9, weight: .medium)
+        self.addSubview(self.caption)
+        self.addSubview(content)
+        content.widthHandler = { [weak self] in self?.resize() }
+    }
+    
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+    
+    // Let the status button handle clicks on the caption as well as the widget.
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    
+    func settings() -> NSView { self.content.settings() }
+    
+    func identify(_ disk: drive, label: String?) {
+        self.toolTip = "\(disk.displayName) (\(disk.BSDName))"
+        self.setAccessibilityLabel(disk.displayName)
+        if let mini = self.content as? Mini, mini.labelState {
+            mini.setTitle(label)
+            self.caption.isHidden = true
+        } else {
+            self.caption.stringValue = label ?? ""
+            self.caption.isHidden = label == nil
+            self.caption.sizeToFit()
+            self.content.isHidden = self.content is Label && label != nil
+        }
+        self.resize()
+    }
+    
+    private func resize() {
+        let offset = self.caption.isHidden ? 0 : self.caption.frame.width + 1
+        self.caption.setFrameOrigin(NSPoint(x: 0, y: (self.frame.height - self.caption.frame.height) / 2))
+        self.content.setFrameOrigin(NSPoint(x: offset, y: 0))
+        let width = offset + (self.content.isHidden ? 0 : self.content.frame.width)
+        guard self.frame.width != width else { return }
+        self.setFrameSize(NSSize(width: width, height: self.frame.height))
+        self.widthHandler?()
+    }
+}
+
 public class Disk: Module {
     private let popupView: Popup = Popup(.disk)
     private let settingsView: Settings = Settings(.disk)
@@ -269,9 +280,7 @@ public class Disk: Module {
     private var processReader: ProcessReader?
     private var smartReader: SMARTReader?
     
-    private var selectedDisk: String {
-        Store.shared.string(key: "\(ModuleType.disk.stringValue)_disk", defaultValue: "")
-    }
+    private var selectedDisks: [drive] = []
     
     private var textValue: String {
         Store.shared.string(key: "\(self.name)_textWidgetValue", defaultValue: "$capacity.free/$capacity.total")
@@ -286,6 +295,7 @@ public class Disk: Module {
     }
     
     public init() {
+        DiskSelection.migrateWidgets()
         super.init(
             moduleType: .disk,
             popup: self.popupView,
@@ -296,14 +306,22 @@ public class Disk: Module {
         )
         guard self.available else { return }
         
+        self.menuBar.instanceProvider = { [weak self] existing in
+            self?.volumeWidgets(reusing: existing) ?? []
+        }
+        NotificationCenter.default.addObserver(self, selector: #selector(self.settingChanged), name: Store.didChange, object: nil)
+        for name in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification, NSWorkspace.didRenameVolumeNotification] {
+            NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(self.volumesChanged), name: name, object: nil)
+        }
+        
         self.capacityReader = CapacityReader(.disk) { [weak self] value in
             if let value {
-                self?.capacityCallback(value)
+                DispatchQueue.main.async { self?.capacityCallback(value) }
             }
         }
         self.activityReader = ActivityReader(.disk, history: true) { [weak self] value in
             if let value {
-                self?.activityCallback(value)
+                DispatchQueue.main.async { self?.activityCallback(value) }
             }
         }
         self.processReader = ProcessReader(.disk) { [weak self] value in
@@ -318,12 +336,9 @@ public class Disk: Module {
             }
         }
         
-        self.settingsView.stackHandler = { [weak self] in
-            self?.updateStack()
-        }
         self.settingsView.selectedDiskHandler = { [weak self] in
-            DispatchQueue.global(qos: .background).async {
-                self?.capacityReader?.read()
+            if let value = self?.capacityReader?.value {
+                self?.capacityCallback(value)
             }
         }
         self.settingsView.callback = { [weak self] in
@@ -349,16 +364,76 @@ public class Disk: Module {
         self.setReaders([self.capacityReader, self.activityReader, self.processReader, self.smartReader])
     }
     
+    deinit {
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+    }
+    
+    @objc private func volumesChanged(_ notification: Notification) {
+        guard self.enabled else { return }
+        DispatchQueue.global(qos: .background).async { [weak self] in
+            self?.capacityReader?.read()
+        }
+    }
+    
+    // The settings controls belong to the original widget. Only rebuild copies
+    // of the type whose display preferences changed.
+    @objc private func settingChanged(_ notification: Notification) {
+        guard let key = notification.object as? String, key.hasPrefix("Disk_") || key.hasPrefix("SSD_") else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.enabled else { return }
+            if key == "Disk_base" || key == "Disk_speedUnit" {
+                for widget in self.menuBar.activeWidgets where widget.type == .speed {
+                    (widget.item as? DiskMenuBarWidget)?.content.needsDisplay = true
+                }
+                return
+            }
+            if key == "Disk_textWidgetValue" || key == "Disk_mainColor" {
+                self.menuBar.refreshInstances()
+                return
+            }
+            for prototype in self.menuBar.widgets where prototype.isActive {
+                guard let view = prototype.item as? WidgetWrapper else { continue }
+                if key.hasPrefix("\(view.title)_\(prototype.type.rawValue)_") {
+                    self.menuBar.refreshInstances(replacing: prototype.type)
+                    return
+                }
+            }
+        }
+    }
+    
+    private func volumeWidgets(reusing existing: [SWidget]) -> [SWidget] {
+        let labels = DiskSelection.labels(for: self.selectedDisks)
+        var result: [SWidget] = []
+        for prototype in self.menuBar.widgets where prototype.isActive {
+            for disk in self.selectedDisks {
+                let widget: SWidget
+                if let current = existing.first(where: { $0.type == prototype.type && $0.instanceID == disk.uuid }) {
+                    widget = current
+                } else {
+                    guard let content = prototype.type.newView(for: self.config) else { continue }
+                    widget = SWidget(prototype.type, defaultWidget: prototype.defaultWidget, module: self.name, item: DiskMenuBarWidget(content), instanceID: disk.uuid, image: prototype.image)
+                    if let sample = self.activityReader?.value?.first(where: { $0.uuid == disk.uuid }) {
+                        self.updateActivity(content, sample.activity)
+                    }
+                }
+                guard let view = widget.item as? DiskMenuBarWidget else { continue }
+                let named = self.selectedDisks.count > 1 || (!disk.root && prototype.type == .mini)
+                view.identify(disk, label: named ? labels[disk.uuid] : nil)
+                self.updateCapacity(view.content, disk)
+                result.append(widget)
+            }
+        }
+        return result
+    }
+    
     private func capacityCallback(_ value: Disks) {
         guard self.enabled else { return }
         
-        let selectedDisk = self.selectedDisk
-        let mainDisk = value.first(where: { $0.mediaName == selectedDisk }) ?? value.first(where: { $0.root })
-        DispatchQueue.main.async(execute: {
-            self.popupView.capacityCallback(value, mainDiskID: mainDisk?.uuid)
-            self.previewView.capacityCallback(value)
-            self.updateStack()
-        })
+        self.selectedDisks = DiskSelection.selected(from: value.array)
+        self.menuBar.refreshInstances()
+        let mainDisk = self.selectedDisks.first
+        self.popupView.capacityCallback(value, mainDiskID: mainDisk?.uuid)
+        self.previewView.capacityCallback(value)
         self.settingsView.setList(value)
         
         guard let d = mainDisk else {
@@ -370,97 +445,87 @@ public class Disk: Module {
         self.notificationsView.utilizationCallback(d.percentage)
         self.summaryCallback(d.size > 0 ? d.percentage : nil)
         
-        self.menuBar.widgets.filter{ $0.isActive }.forEach { (w: SWidget) in
-            switch w.item {
-            case let widget as Mini: widget.setValue(d.percentage)
-            case let widget as BarChart: widget.setValue([[ColorValue(d.percentage)]])
-            case let widget as MemoryWidget:
-                widget.setValue((DiskSize(d.free).getReadableMemory(), DiskSize(d.size - d.free).getReadableMemory()), usedPercentage: d.percentage)
-            case let widget as PieChart:
-                widget.setValue([
-                    ColorValue(d.percentage, color: self.mainColor)
-                ])
-            case let widget as TextWidget:
-                var text = "\(self.textValue)"
-                let pairs = TextWidget.parseText(text)
-                pairs.forEach { pair in
-                    var replacement: String? = nil
-                    
-                    switch pair.key {
-                    case "$capacity":
-                        switch pair.value {
-                        case "total": replacement = DiskSize(d.size).getReadableMemory()
-                        case "used": replacement = DiskSize(d.size - d.free).getReadableMemory()
-                        case "free": replacement = DiskSize(d.free).getReadableMemory()
-                        default: return
-                        }
-                    case "$percentage":
-                        var percentage: Int
-                        if d.size == 0 {
-                            percentage = 0
-                        } else {
-                            switch pair.value {
-                            case "used": percentage = Int((Double(d.size - d.free) / Double(d.size)) * 100)
-                            case "free": percentage = Int((Double(d.free) / Double(d.size)) * 100)
-                            default: return
-                            }
-                        }
-                        replacement = "\(percentage < 0 ? 0 : percentage)%"
-                    default: return
-                    }
-                    
-                    if let replacement {
-                        let key = pair.value.isEmpty ? pair.key : "\(pair.key).\(pair.value)"
-                        text = text.replacingOccurrences(of: key, with: replacement)
-                    }
-                }
-                widget.setValue(text)
-            default: break
-            }
-        }
-        
         if self.systemWidgetsUpdatesState {
             SystemWidgetUpdates.shared.update(d, key: "Disk@CapacityReader", kinds: [Disk_entry.kind, "UnitedWidget"], defaults: self.userDefaults)
         }
     }
     
-    private func activityCallback(_ value: Disks) {
-        guard self.enabled else { return }
-        
-        DispatchQueue.main.async(execute: {
-            self.popupView.activityCallback(value)
-            self.previewView.activityCallback(value)
-            self.updateStack()
-        })
-        
-        let selectedDisk = self.selectedDisk
-        guard let d = value.first(where: { $0.mediaName == selectedDisk }) ?? value.first(where: { $0.root }) else {
-            return
-        }
-        
-        self.portalView.activityCallback(d)
-        
-        self.menuBar.widgets.filter{ $0.isActive }.forEach { (w: SWidget) in
-            switch w.item {
-            case let widget as SpeedWidget:
-                widget.setValue(input: d.activity.read, output: d.activity.write)
-            case let widget as NetworkChart:
-                widget.setValue(upload: Double(d.activity.write), download: Double(d.activity.read))
-                if self.capacityReader?.interval != 1 {
-                    self.settingsView.setUpdateInterval(value: 1)
+    private func updateCapacity(_ item: widget_p, _ d: drive) {
+        switch item {
+        case let widget as Mini: widget.setValue(d.percentage)
+        case let widget as BarChart: widget.setValue([[ColorValue(d.percentage)]])
+        case let widget as MemoryWidget:
+            widget.setValue((DiskSize(d.free).getReadableMemory(), DiskSize(d.size - d.free).getReadableMemory()), usedPercentage: d.percentage)
+        case let widget as PieChart:
+            widget.setValue([
+                ColorValue(d.percentage, color: self.mainColor)
+            ])
+        case let widget as TextWidget:
+            var text = "\(self.textValue)"
+            let pairs = TextWidget.parseText(text)
+            pairs.forEach { pair in
+                var replacement: String? = nil
+                
+                switch pair.key {
+                case "$capacity":
+                    switch pair.value {
+                    case "total": replacement = DiskSize(d.size).getReadableMemory()
+                    case "used": replacement = DiskSize(d.size - d.free).getReadableMemory()
+                    case "free": replacement = DiskSize(d.free).getReadableMemory()
+                    default: return
+                    }
+                case "$percentage":
+                    var percentage: Int
+                    if d.size == 0 {
+                        percentage = 0
+                    } else {
+                        switch pair.value {
+                        case "used": percentage = Int((Double(d.size - d.free) / Double(d.size)) * 100)
+                        case "free": percentage = Int((Double(d.free) / Double(d.size)) * 100)
+                        default: return
+                        }
+                    }
+                    replacement = "\(percentage < 0 ? 0 : percentage)%"
+                default: return
                 }
-            default: break
+                
+                if let replacement {
+                    let key = pair.value.isEmpty ? pair.key : "\(pair.key).\(pair.value)"
+                    text = text.replacingOccurrences(of: key, with: replacement)
+                }
             }
+            widget.setValue(text)
+        default: break
         }
     }
     
-    private func updateStack() {
-        guard let widget = self.menuBar.widgets.first(where: { $0.isActive && $0.type == .stack })?.item as? StackWidget,
-              let capacity = self.capacityReader?.value else { return }
+    private func activityCallback(_ value: Disks) {
+        guard self.enabled else { return }
+        self.popupView.activityCallback(value)
+        self.previewView.activityCallback(value)
         
-        let base = DataSizeBase(rawValue: Store.shared.string(key: "\(self.name)_base", defaultValue: "byte")) ?? .byte
-        let unit = Store.shared.string(key: "\(self.name)_speedUnit", defaultValue: NetworkSpeedUnitAuto)
-        widget.setValues(DiskStack.values(capacity: capacity.array, activity: self.activityReader?.value?.array ?? [], base: base, unit: unit))
+        let disks = value.array
+        if let main = disks.first(where: { $0.uuid == self.selectedDisks.first?.uuid }) {
+            self.portalView.activityCallback(main)
+        }
+        for widget in self.menuBar.activeWidgets {
+            guard let view = widget.item as? DiskMenuBarWidget else { continue }
+            let activity = disks.first { $0.uuid == widget.instanceID }?.activity ?? stats()
+            self.updateActivity(view.content, activity)
+        }
+    }
+    
+    private func updateActivity(_ item: widget_p, _ activity: stats) {
+        switch item {
+        case let widget as SpeedWidget:
+            widget.setValue(input: activity.read, output: activity.write)
+        case let widget as NetworkChart:
+            widget.setValue(upload: Double(activity.write), download: Double(activity.read))
+            if self.capacityReader?.interval != 1 {
+                self.settingsView.setUpdateInterval(value: 1)
+            }
+        default: break
+        }
     }
     
     private func SMARTCallback(_ value: Disks) {

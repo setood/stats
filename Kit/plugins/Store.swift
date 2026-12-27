@@ -13,6 +13,7 @@ import Cocoa
 
 public class Store {
     public static let shared = Store()
+    public static let didChange = Notification.Name("Store.didChange")
     private let defaults = UserDefaults.standard
     private var cache: [String: Any] = [:]
     private let cacheQueue = DispatchQueue(label: "eu.exelban.Stats.Store.cache", attributes: .concurrent)
@@ -43,6 +44,7 @@ public class Store {
         } else {
             self.defaults.removeObject(forKey: key)
         }
+        NotificationCenter.default.post(name: Self.didChange, object: key)
     }
     
     public func exist(key: String) -> Bool {

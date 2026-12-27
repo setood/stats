@@ -10,56 +10,71 @@
 //
 
 import XCTest
-import Kit
 
 @testable import Disk
 
 class DiskTests: XCTestCase {
-    func testStackJoinsActivityByUUIDAndKeepsPerVolumeMetrics() {
-        let internalDisk = drive(uuid: "a", mediaName: "Data", root: true, size: 100, free: 25)
-        let externalDisk = drive(uuid: "b", mediaName: "Data", removable: true, size: 2_000_000, free: 500_000)
-        let activity = [drive(uuid: "b", activity: stats(read: 90_000, write: 3_000)), drive(uuid: "a", activity: stats(read: 5_000))]
-        let rows = DiskStack.values(capacity: [internalDisk, externalDisk], activity: activity, base: .byte, unit: "auto") { disk in
-            disk.root ? DiskStack(label: "SSD", metrics: [.usage, .read]) : DiskStack(label: "HDD", metrics: [.free, .write])
-        }
-        XCTAssertEqual(rows.map { $0.key }, ["Disk_a", "Disk_b"])
-        XCTAssertEqual(rows.map { $0.value }, ["SSD 75% R 5 KB/s", "HDD 500 KB W 3 KB/s"])
+    func testDiskSelectionUsesLegacyNameOrStartupVolume() {
+        let root = drive(uuid: "a", mediaName: "Macintosh HD", root: true)
+        let backup = drive(uuid: "b", mediaName: "iphoneBackup")
+        let selection = DiskSelection(ids: [], legacyName: backup.mediaName)
+        XCTAssertEqual(selection.resolve([root, backup]).map { $0.uuid }, ["b"])
+        XCTAssertEqual(selection.resolve([root]).map { $0.uuid }, ["a"])
+        XCTAssertTrue(selection.resolve([]).isEmpty)
+        XCTAssertEqual(selection.toggling(root.uuid, in: [root, backup]), ["b", "a"])
     }
     
-    func testStackHandlesDisconnectAndMissingActivity() {
-        let disk = drive(uuid: "b", mediaName: "Backup", size: 0)
-        let settings = DiskStack(label: "", metrics: [.usage, .read, .write])
-        let removed = DiskStack.values(capacity: [], activity: [disk], base: .byte, unit: "auto") { _ in settings }
-        XCTAssertTrue(removed.isEmpty)
-        let mounted = DiskStack.values(capacity: [disk], activity: [], base: .byte, unit: "auto") { _ in settings }
-        XCTAssertEqual(mounted.first?.value, "Backup 0% R – W –")
+    func testDiskSelectionPersistsOrderAndTogglesOnlyChosenVolume() {
+        let root = drive(uuid: "a", mediaName: "Macintosh HD", root: true)
+        let backup = drive(uuid: "b", mediaName: "iphoneBackup")
+        let initial = DiskSelection(ids: [], legacyName: "")
+        let saved = initial.toggling(backup.uuid, in: [root, backup])
+        let restored = DiskSelection(ids: saved, legacyName: "")
+        XCTAssertEqual(restored.resolve([backup, root]).map { $0.uuid }, ["a", "b"])
+        XCTAssertEqual(restored.toggling(backup.uuid, in: [root, backup]), ["a"])
+        XCTAssertEqual(restored.toggling(root.uuid, in: [root, backup]), ["b"])
     }
     
-    func testStackSkipsHiddenDisksAndRespectsSpeedUnits() {
-        let disk = drive(uuid: "a", BSDName: "disk1", activity: stats(read: 1_000_000, write: 500_000))
-        let hidden = drive(uuid: "b")
-        let rows = DiskStack.values(capacity: [hidden, disk], activity: [disk], base: .bit, unit: "MB") { volume in
-            DiskStack(label: "", metrics: volume.uuid == hidden.uuid ? [] : [.read, .write])
-        }
-        XCTAssertEqual(rows.map { $0.value }, ["disk1 R 8.00 Mb/s W 4.00 Mb/s"])
+    func testDiskSelectionRestoresDetachedVolumesWithoutDuplicates() {
+        let root = drive(uuid: "a", mediaName: "Data", root: true)
+        let backup = drive(uuid: "b", mediaName: "Data", BSDName: "disk6")
+        let other = drive(uuid: "c", mediaName: "Archive")
+        let selection = DiskSelection(ids: ["b", "a", "b"], legacyName: "")
+        XCTAssertEqual(selection.resolve([root]).map { $0.uuid }, ["a"])
+        XCTAssertEqual(selection.resolve([root, backup]).map { $0.uuid }, ["b", "a"])
+        let external = DiskSelection(ids: ["b"], legacyName: "")
+        XCTAssertEqual(external.resolve([root]).map { $0.uuid }, ["a"])
+        XCTAssertEqual(external.toggling(other.uuid, in: [root, other]), ["b", "a", "c"])
+        XCTAssertEqual(external.resolve([root, backup]).map { $0.uuid }, ["b"])
     }
     
-    func testStackPreferencesFollowVolumeAcrossRemounts() {
-        var disk = drive(uuid: UUID().uuidString, mediaName: "Backup", BSDName: "disk4")
-        let key = disk.stackKey
-        defer {
-            Store.shared.remove(key)
-            Store.shared.remove("\(key)_label")
-        }
-        XCTAssertEqual(DiskStack.settings(for: disk).metrics, [.usage])
-        Store.shared.set(key: key, value: ["free", "read"])
-        Store.shared.set(key: "\(key)_label", value: "HDD")
-        disk.mediaName = "Renamed"
-        disk.BSDName = "disk6"
-        let rows = DiskStack.values(capacity: [disk], activity: [], base: .byte, unit: "auto")
-        XCTAssertEqual(rows.first?.value, "HDD 0 KB R –")
-        Store.shared.set(key: key, value: [])
-        XCTAssertTrue(DiskStack.settings(for: disk).metrics.isEmpty)
+    func testDiskWidgetMigrationPreservesOtherWidgets() {
+        XCTAssertEqual(DiskSelection.migratedWidgets("mini,sensors"), "mini")
+        XCTAssertEqual(DiskSelection.migratedWidgets("sensors"), "mini")
+        XCTAssertEqual(DiskSelection.migratedWidgets("speed,mini,sensors,mini,text"), "speed,mini,text")
+        XCTAssertEqual(DiskSelection.migratedWidgets("speed,text"), "speed,text")
+        XCTAssertEqual(DiskSelection.migratedWidgets(""), "")
+    }
+    
+    func testDiskLabelsKeepShortNamesAndUseBSDNameForBlankVolumes() {
+        let root = drive(uuid: "a", mediaName: "Macintosh HD", root: true)
+        let backup = drive(uuid: "b", mediaName: "iphoneBackup")
+        let unnamed = drive(uuid: "c", mediaName: "  ", BSDName: "disk6")
+        let unknown = drive(uuid: "d")
+        XCTAssertEqual(root.displayName, "Macintosh HD")
+        XCTAssertEqual(unnamed.displayName, "disk6")
+        let labels = DiskSelection.labels(for: [root, backup, unnamed, unknown])
+        XCTAssertEqual(labels, ["a": "MacHD", "b": "iphone", "c": "disk6", "d": "–"])
+    }
+    
+    func testDiskLabelsDistinguishDuplicateNamesAndPrefixes() {
+        let first = drive(uuid: "a", mediaName: "Backup A")
+        let second = drive(uuid: "b", mediaName: "Backup B")
+        let third = drive(uuid: "c", mediaName: "backup A")
+        let labels = DiskSelection.labels(for: [first, second, first, third])
+        XCTAssertEqual(labels["a"], "Backup")
+        XCTAssertEqual(Set(labels.values.map { $0.lowercased() }).count, 3)
+        XCTAssertTrue(labels.values.allSatisfy { $0.count <= 6 })
     }
     
     func testDiskCounterValidation() {

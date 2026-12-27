@@ -31,6 +31,93 @@ You can use a combination of any of the variables.
 </ul>
 """
 
+extension drive {
+    var displayName: String {
+        let name = self.mediaName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !name.isEmpty { return name }
+        return self.BSDName.isEmpty ? "–" : self.BSDName
+    }
+}
+
+struct DiskSelection {
+    static let key = "Disk_disks"
+    let ids: [String]
+    let legacyName: String
+    
+    static var stored: DiskSelection {
+        DiskSelection(
+            ids: Store.shared.array(key: Self.key, defaultValue: []) as? [String] ?? [],
+            legacyName: Store.shared.string(key: "Disk_disk", defaultValue: "")
+        )
+    }
+    
+    static func selected(from disks: [drive]) -> [drive] {
+        Self.stored.resolve(disks)
+    }
+    
+    static func labels(for disks: [drive]) -> [String: String] {
+        let limit = 6
+        var labels = [String: String]()
+        var used = Set<String>()
+        for disk in disks where labels[disk.uuid] == nil {
+            let name = disk.displayName
+            let base = name == "Macintosh HD" ? "MacHD" : String(name.filter { !$0.isWhitespace }.prefix(limit))
+            var label = base
+            var number = 1
+            while !used.insert(label.lowercased()).inserted {
+                number += 1
+                let suffix = String(number)
+                label = String(base.prefix(max(0, limit - suffix.count))) + suffix
+            }
+            labels[disk.uuid] = label
+        }
+        return labels
+    }
+    
+    func resolve(_ disks: [drive]) -> [drive] {
+        var seen = Set<String>()
+        let mounted = self.ids.compactMap { id -> drive? in
+            guard seen.insert(id).inserted else { return nil }
+            return disks.first { $0.uuid == id }
+        }
+        if !mounted.isEmpty { return mounted }
+        if self.ids.isEmpty, !self.legacyName.isEmpty, let legacy = disks.first(where: { $0.mediaName == self.legacyName }) {
+            return [legacy]
+        }
+        // The startup volume is a temporary fallback. Keep detached volume IDs for reconnection.
+        guard let root = disks.first(where: { $0.root }) else { return [] }
+        return [root]
+    }
+    
+    func toggling(_ id: String, in disks: [drive]) -> [String] {
+        let visible = self.resolve(disks).map { $0.uuid }
+        var selection = self.ids + visible.filter { !self.ids.contains($0) }
+        if visible.contains(id) {
+            guard visible.count > 1 else { return self.ids }
+            selection.removeAll { $0 == id }
+        } else if disks.contains(where: { $0.uuid == id }) {
+            selection.append(id)
+        }
+        return selection
+    }
+    
+    static func migratedWidgets(_ raw: String) -> String {
+        let widgets = raw.split(separator: ",")
+        guard widgets.contains("sensors") else { return raw }
+        var seen = Set<Substring>()
+        let remaining = widgets.filter { $0 != "sensors" && seen.insert($0).inserted }
+        return remaining.isEmpty ? "mini" : remaining.joined(separator: ",")
+    }
+    
+    static func migrateWidgets() {
+        let raw = Store.shared.string(key: "Disk_widget", defaultValue: "")
+        let updated = Self.migratedWidgets(raw)
+        if raw != updated {
+            Store.shared.set(key: "Disk_widget", value: updated)
+        }
+    }
+}
+
 internal class Settings: NSStackView, Settings_v, NSTextFieldDelegate {
     private let title: String
     
@@ -44,25 +131,20 @@ internal class Settings: NSStackView, Settings_v, NSTextFieldDelegate {
     private var ATASMARTState: Bool = false
     private var textValue: String = "$capacity.free/$capacity.total"
     
-    var stackHandler: () -> Void = {}
     public var selectedDiskHandler: () -> Void = {}
     public var callback: (() -> Void) = {}
     public var setInterval: ((_ value: Int) -> Void) = {_ in }
     public var setSMARTInterval: ((_ value: Int) -> Void) = {_ in }
     public var callbackWhenUpdateNumberOfProcesses: (() -> Void) = {}
     
-    private var selectedDisk: String
-    private var button: NSPopUpButton?
-    
+    private let button = NSPopUpButton(frame: .zero, pullsDown: true)
     private var list: [drive] = []
-    private var stackSection: PreferencesSection?
     
     private let textWidgetHelpPanel: HelpHUD = HelpHUD(textWidgetHelp)
     
     public init(_ module: ModuleType) {
         self.title = module.stringValue
         
-        self.selectedDisk = Store.shared.string(key: "\(self.title)_disk", defaultValue: "")
         self.removableState = Store.shared.bool(key: "\(self.title)_removable", defaultValue: self.removableState)
         self.updateIntervalValue = Store.shared.int(key: "\(self.title)_updateInterval", defaultValue: self.updateIntervalValue)
         self.updateSMARTIntervalValue = Store.shared.int(key: "\(self.title)_updateSMARTInterval", defaultValue: self.updateSMARTIntervalValue)
@@ -75,6 +157,9 @@ internal class Settings: NSStackView, Settings_v, NSTextFieldDelegate {
         
         super.init(frame: NSRect.zero)
         
+        self.button.autoenablesItems = false
+        (self.button.cell as? NSPopUpButtonCell)?.altersStateOfSelectedItem = false
+        self.button.widthAnchor.constraint(lessThanOrEqualToConstant: 250).isActive = true
         self.orientation = .vertical
         self.spacing = Constants.Settings.margin
     }
@@ -102,26 +187,16 @@ internal class Settings: NSStackView, Settings_v, NSTextFieldDelegate {
             ))
         ]))
         
-        self.button = self.selectView(
-            action: #selector(self.handleSelection),
-            items: [],
-            selected: ""
-        )
+        self.updateDiskButton()
         self.addArrangedSubview(PreferencesSection([
-            PreferencesRow(localizedString("Disk to show"), component: self.button!),
+            PreferencesRow(localizedString("Disk to show"), component: self.button),
             PreferencesRow(localizedString("Show removable disks"), component: self.switchView(
                 action: #selector(self.toggleRemovable),
                 state: self.removableState
             ))
         ]))
         
-        self.updateDiskButton()
-        self.stackSection = widgets.contains(.stack) ? self.makeStackSection() : nil
-        if let section = self.stackSection {
-            self.addArrangedSubview(section)
-        }
-        
-        if widgets.contains(.speed) || widgets.contains(.stack) {
+        if widgets.contains(where: { $0 == .speed }) {
             self.addArrangedSubview(PreferencesSection([
                 PreferencesRow(localizedString("Base"), component: self.selectView(
                     action: #selector(self.toggleBase),
@@ -165,58 +240,41 @@ internal class Settings: NSStackView, Settings_v, NSTextFieldDelegate {
     internal func setList(_ list: Disks) {
         DispatchQueue.main.async {
             let disks = list.array
-            guard !self.list.elementsEqual(disks, by: { $0.uuid == $1.uuid && $0.mediaName == $1.mediaName }) else { return }
+            guard !self.list.elementsEqual(disks, by: { $0.uuid == $1.uuid && $0.mediaName == $1.mediaName && $0.BSDName == $1.BSDName }) else { return }
             self.list = disks
             self.updateDiskButton()
-            if let section = self.stackSection, let index = self.arrangedSubviews.firstIndex(of: section) {
-                section.removeFromSuperview()
-                let updated = self.makeStackSection()
-                self.stackSection = updated
-                self.insertArrangedSubview(updated, at: index)
-            }
         }
     }
     
     private func updateDiskButton() {
-        self.button?.removeAllItems()
-        self.button?.addItems(withTitles: self.list.map { $0.mediaName })
-        if !self.selectedDisk.isEmpty {
-            self.button?.selectItem(withTitle: self.selectedDisk)
-        }
-    }
-    
-    private func makeStackSection() -> PreferencesSection {
-        let rows = self.list.map { disk -> PreferencesRow in
-            let config = DiskStack.settings(for: disk)
-            let label = self.inputField(id: "\(disk.stackKey)_label", value: config.label, placeholder: localizedString("Label"), width: 72)
-            let metrics = NSSegmentedControl(
-                labels: ["%", localizedString("Free"), localizedString("Read"), localizedString("Write")],
-                trackingMode: .selectAny, target: self, action: #selector(self.toggleStackMetrics)
-            )
-            metrics.identifier = NSUserInterfaceItemIdentifier(disk.stackKey)
-            metrics.controlSize = .small
-            metrics.setToolTip(localizedString("Used"), forSegment: 0)
-            for (index, metric) in DiskStack.Metric.allCases.enumerated() {
-                metrics.setSelected(config.metrics.contains(metric), forSegment: index)
+        let selected = DiskSelection.selected(from: self.list)
+        let names = selected.map { $0.displayName }
+        let title = names.count > 1 ? "\(names[0]) +\(names.count - 1)" : names.first ?? "–"
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        menu.addItem(NSMenuItem(title: title, action: nil, keyEquivalent: ""))
+        for disk in self.list {
+            var name = disk.displayName
+            if !disk.BSDName.isEmpty && self.list.contains(where: { $0.displayName == name && $0.uuid != disk.uuid }) {
+                name += " (\(disk.BSDName))"
             }
-            return PreferencesRow(disk.stackName, component: NSStackView(views: [label, metrics]))
+            let item = NSMenuItem(title: name, action: #selector(self.handleSelection), keyEquivalent: "")
+            item.target = self
+            item.representedObject = disk.uuid
+            let checked = selected.contains { $0.uuid == disk.uuid }
+            item.state = checked ? .on : .off
+            item.isEnabled = !checked || selected.count > 1
+            menu.addItem(item)
         }
-        return PreferencesSection(title: localizedString("Stack widget"), rows)
+        self.button.menu = menu
+        self.button.toolTip = names.joined(separator: ", ")
+        self.button.isEnabled = !self.list.isEmpty
     }
     
-    @objc private func toggleStackMetrics(_ sender: NSSegmentedControl) {
-        guard let key = sender.identifier?.rawValue else { return }
-        let metrics = DiskStack.Metric.allCases.enumerated().compactMap { index, metric in
-            sender.isSelected(forSegment: index) ? metric.rawValue : nil
-        }
-        Store.shared.set(key: key, value: metrics)
-        self.stackHandler()
-    }
-    
-    private func inputField(id: String, value: String, placeholder: String, width: CGFloat = 250) -> NSView {
+    private func inputField(id: String, value: String, placeholder: String) -> NSView {
         let field: NSTextField = NSTextField()
         field.identifier = NSUserInterfaceItemIdentifier(id)
-        field.widthAnchor.constraint(equalToConstant: width).isActive = true
+        field.widthAnchor.constraint(equalToConstant: 250).isActive = true
         field.font = NSFont.systemFont(ofSize: 12, weight: .regular)
         field.textColor = .textColor
         field.isEditable = true
@@ -237,10 +295,11 @@ internal class Settings: NSStackView, Settings_v, NSTextFieldDelegate {
             self.callbackWhenUpdateNumberOfProcesses()
         }
     }
-    @objc private func handleSelection(_ sender: NSPopUpButton) {
-        guard let item = sender.selectedItem else { return }
-        self.selectedDisk = item.title
-        Store.shared.set(key: "\(self.title)_disk", value: item.title)
+    @objc private func handleSelection(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        let ids = DiskSelection.stored.toggling(id, in: self.list)
+        Store.shared.set(key: DiskSelection.key, value: ids)
+        self.updateDiskButton()
         self.selectedDiskHandler()
     }
     @objc private func toggleRemovable(_ sender: NSControl) {
@@ -290,9 +349,6 @@ internal class Settings: NSStackView, Settings_v, NSTextFieldDelegate {
             if field.identifier == NSUserInterfaceItemIdentifier("text") {
                 self.textValue = field.stringValue
                 Store.shared.set(key: "\(self.title)_textWidgetValue", value: self.textValue)
-            } else if let key = field.identifier?.rawValue, key.hasSuffix("_stack_label") {
-                Store.shared.set(key: key, value: field.stringValue.trimmingCharacters(in: .whitespaces))
-                self.stackHandler()
             }
         }
     }

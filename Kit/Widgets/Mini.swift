@@ -12,7 +12,7 @@
 import Cocoa
 
 public class Mini: WidgetWrapper {
-    private var labelState: Bool = true
+    public private(set) var labelState: Bool = true
     private var colorState: SColor = .monochrome
     private var alignmentState: String = "left"
     

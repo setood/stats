@@ -2584,7 +2584,7 @@ public final class PopupHotKeys {
     
     private func togglePopup(_ id: UInt32) {
         guard let module = self.modules.first(where: { $0.enabled && $0.moduleType.rawValue == Int(id) }),
-              let widget = module.menuBar.widgets.first(where: { $0.isActive }),
+              let widget = module.menuBar.activeWidgets.first,
               let window = widget.item.window else { return }
         
         NotificationCenter.default.post(name: .togglePopup, object: nil, userInfo: [
