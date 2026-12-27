@@ -1,0 +1,39 @@
+name: Stats disk preview
+on:
+  push:
+    branches: [ci/disk-preview-b6d6d48]
+permissions:
+  contents: read
+jobs:
+  app:
+    if: github.repository == 'setood/stats'
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          ref: b6d6d4890dc5599021ac8e3562cbb692a558167d
+      - name: Build and package Stats for local testing
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcodebuild -quiet -project Stats.xcodeproj -scheme Stats \
+            -configuration Release -destination 'generic/platform=macOS' \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            CODE_SIGNING_ALLOWED=NO ONLY_ACTIVE_ARCH=NO build
+          app="$RUNNER_TEMP/DerivedData/Build/Products/Release/Stats.app"
+          test -x "$app/Contents/MacOS/Stats"
+          lipo -archs "$app/Contents/MacOS/Stats"
+          codesign --force --deep --sign - "$app"
+          codesign --verify --deep --strict "$app"
+          ditto -c -k --keepParent "$app" "$RUNNER_TEMP/Stats.zip"
+          shasum -a 256 "$RUNNER_TEMP/Stats.zip"
+      - name: Upload test app
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: Stats-macOS-b6d6d48
+          path: ${{ runner.temp }}/Stats.zip
+          if-no-files-found: error
+          retention-days: 7
